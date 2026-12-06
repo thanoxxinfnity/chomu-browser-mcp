@@ -1,9 +1,9 @@
 import express from "express";
-import cors from "cors";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { chromium } from "playwright";
+import chromium from "@sparticuz/chromium";
+import { chromium as playwrightChromium } from "playwright-core";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import {
@@ -12,15 +12,24 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 
 const app = express();
-app.use(cors());
+
+// Built-in CORS headers (bina extra cors package ke)
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") return res.sendStatus(200);
+  next();
+});
 
 const PORT = process.env.PORT || 8000;
 
+// Startup par purane temp aur sparticuz cache folders saaf karein (ENOSPC fix)
 function cleanStaleTempDirs() {
   try {
     const tmpDir = os.tmpdir();
     for (const entry of fs.readdirSync(tmpDir)) {
-      if (entry.startsWith("aura_pw_")) {
+      if (entry.startsWith("aura_pw_") || entry.startsWith("core-dumps")) {
         fs.rmSync(path.join(tmpDir, entry), { recursive: true, force: true });
       }
     }
@@ -33,22 +42,25 @@ async function browsePageClean(targetUrl) {
   let context = null;
 
   try {
-    context = await chromium.launchPersistentContext(userDataDir, {
+    const execPath = await chromium.executablePath();
+    // Safe headless flags (bina --user-data-dir ke)
+    const safeArgs = [
+      ...chromium.args.filter(arg => !arg.startsWith("--user-data-dir")),
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-gpu",
+      "--disk-cache-size=1"
+    ];
+
+    context = await playwrightChromium.launchPersistentContext(userDataDir, {
+      executablePath: execPath,
       headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-gpu",
-        "--no-first-run",
-        "--no-zygote",
-        "--single-process",
-        "--disk-cache-size=1"
-      ]
+      args: safeArgs
     });
 
     const page = context.pages()[0] || (await context.newPage());
-    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
     const title = await page.title();
     const bodyText = await page.evaluate(() => document.body?.innerText || "");
 
@@ -58,6 +70,7 @@ async function browsePageClean(targetUrl) {
     if (context) {
       await context.close().catch(() => {});
     }
+    // Har task ke baad browser cache aur temp folder turant saaf karein (ENOSPC fix)
     fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 }
@@ -66,7 +79,7 @@ const transports = new Map();
 
 function createMcpServer() {
   const server = new Server(
-    { name: "aura-browser-mcp", version: "1.0.0" },
+    { name: "chomu-browser-mcp", version: "1.0.0" },
     { capabilities: { tools: {} } }
   );
 
@@ -142,4 +155,3 @@ app.get("/", (req, res) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`AURA Browser MCP Server listening on port ${PORT}`);
 });
-                   
