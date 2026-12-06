@@ -23,8 +23,8 @@ app.use((req, res, next) => {
 
 const PORT = process.env.PORT || 8000;
 
-// /tmp se saare temporary browser/playwright/cache folders saaf karein (/tmp/chromium binary ko chhodkar)
-function purgeTempCaches() {
+// /tmp se saare purane browser/playwright/cache/dump folders saaf karein
+function purgeTempCaches(includeExtractedBinary = false) {
   try {
     const tmpDir = os.tmpdir();
     for (const entry of fs.readdirSync(tmpDir)) {
@@ -33,8 +33,10 @@ function purgeTempCaches() {
         entry.startsWith("playwright") ||
         entry.startsWith("chromium-") ||
         entry.startsWith(".org.chromium.") ||
+        entry.startsWith("core.") ||
         entry === "Crashpad" ||
-        entry === "core-dumps"
+        entry === "core-dumps" ||
+        (includeExtractedBinary && (entry === "chromium" || entry.startsWith("al2")))
       ) {
         fs.rmSync(path.join(tmpDir, entry), { recursive: true, force: true });
       }
@@ -42,67 +44,131 @@ function purgeTempCaches() {
   } catch {}
 }
 
-// Startup par purana kachra saaf karein
-purgeTempCaches();
+// Startup par purana /tmp kachra saaf karein
+purgeTempCaches(true);
+
+// Semaphore: Ek time par sirf 1 hi browser instance chalega (parallel disk spike rokne ke liye)
+let browserQueue = Promise.resolve();
+function runWithSemaphore(taskFn) {
+  const next = browserQueue.then(() => taskFn());
+  browserQueue = next.catch(() => {});
+  return next;
+}
+
+// Fast HTML-to-Text extractor (agar 100MB container disk par Chromium unpack na ho sake to backup)
+async function lightweightHtmlFetch(targetUrl) {
+  const res = await fetch(targetUrl, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36",
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    },
+    signal: AbortSignal.timeout(15000)
+  });
+
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} ${res.statusText}`);
+  }
+
+  const html = await res.text();
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim() : targetUrl;
+
+  const text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<\/(p|div|h1|h2|h3|h4|h5|h6|li|tr|br)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n\s*\n+/g, "\n\n")
+    .trim();
+
+  return `Title: ${title}\n\n${text}`.slice(0, 15000);
+}
 
 async function browsePageClean(targetUrl) {
-  let browser = null;
-  let context = null;
+  return runWithSemaphore(async () => {
+    let browser = null;
+    let context = null;
 
-  try {
-    const execPath = await chromium.executablePath();
-    const safeArgs = [
-      ...chromium.args.filter(arg => !arg.startsWith("--user-data-dir")),
-      "--no-sandbox",
-      "--disable-setuid-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-gpu",
-      "--disable-crash-reporter",
-      "--disable-breakpad",
-      "--no-first-run",
-      "--disk-cache-size=1",
-      "--media-cache-size=1",
-      "--aggressive-cache-discard"
-    ];
+    try {
+      purgeTempCaches(false);
 
-    // Ephemeral incognito browser launch (disk par persistent profile folder nahi banega)
-    browser = await playwrightChromium.launch({
-      executablePath: execPath,
-      headless: true,
-      args: safeArgs
-    });
-
-    context = await browser.newContext({
-      viewport: { width: 1280, height: 720 },
-      userAgent:
-        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
-    });
-
-    const page = await context.newPage();
-
-    // Heavy images/fonts/media block karein taaki RAM aur disk cache bilkul na bhare
-    await page.route("**/*", route => {
-      const type = route.request().resourceType();
-      if (type === "image" || type === "media" || type === "font") {
-        return route.abort();
+      let execPath;
+      try {
+        execPath = await chromium.executablePath();
+      } catch (unpackErr) {
+        // Agar disk full (ENOSPC) ki wajah se unpack fail ho to /tmp poora saaf karke dubara try karein
+        purgeTempCaches(true);
+        execPath = await chromium.executablePath();
       }
-      return route.continue();
-    });
 
-    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
-    await page.waitForTimeout(800); // JS-rendered sites ke liye chhota wait
+      const safeArgs = [
+        ...chromium.args.filter(arg => !arg.startsWith("--user-data-dir")),
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-crash-reporter",
+        "--disable-breakpad",
+        "--no-first-run",
+        "--no-zygote",
+        "--single-process",
+        "--disk-cache-size=1",
+        "--media-cache-size=1",
+        "--aggressive-cache-discard"
+      ];
 
-    const title = await page.title();
-    const bodyText = await page.evaluate(() => document.body?.innerText || "");
+      browser = await playwrightChromium.launch({
+        executablePath: execPath,
+        headless: true,
+        args: safeArgs
+      });
 
-    const cleanText = `Title: ${title}\n\n${bodyText.replace(/\n{3,}/g, "\n\n").trim()}`;
-    return cleanText.slice(0, 15000);
-  } finally {
-    if (context) await context.close().catch(() => {});
-    if (browser) await browser.close().catch(() => {});
-    // Har call ke baad bache hue /tmp/playwright* aur /tmp/chromium-* turant wipe karein
-    purgeTempCaches();
-  }
+      context = await browser.newContext({
+        viewport: { width: 1280, height: 720 },
+        userAgent:
+          "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
+      });
+
+      const page = await context.newPage();
+
+      await page.route("**/*", route => {
+        const type = route.request().resourceType();
+        if (type === "image" || type === "media" || type === "font") {
+          return route.abort();
+        }
+        return route.continue();
+      });
+
+      await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
+      await page.waitForTimeout(800);
+
+      const title = await page.title();
+      const bodyText = await page.evaluate(() => document.body?.innerText || "");
+
+      const cleanText = `Title: ${title}\n\n${bodyText.replace(/\n{3,}/g, "\n\n").trim()}`;
+      return cleanText.slice(0, 15000);
+    } catch (err) {
+      const msg = String(err?.message || "");
+      // Agar 100MB container disk limit par Chromium ENOSPC de to lightweight fetch fallback use karein
+      if (msg.includes("ENOSPC") || msg.includes("Target page, context or browser has been closed")) {
+        purgeTempCaches(true);
+        return await lightweightHtmlFetch(targetUrl);
+      }
+      throw err;
+    } finally {
+      if (context) await context.close().catch(() => {});
+      if (browser) await browser.close().catch(() => {});
+      purgeTempCaches(false);
+    }
+  });
 }
 
 const transports = new Map();
@@ -185,4 +251,3 @@ app.get("/", (req, res) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`AURA Browser MCP Server listening on port ${PORT}`);
 });
-    
