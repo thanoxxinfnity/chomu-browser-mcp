@@ -13,7 +13,6 @@ import {
 
 const app = express();
 
-// Built-in CORS headers (bina extra cors package ke)
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -24,54 +23,85 @@ app.use((req, res, next) => {
 
 const PORT = process.env.PORT || 8000;
 
-// Startup par purane temp aur sparticuz cache folders saaf karein (ENOSPC fix)
-function cleanStaleTempDirs() {
+// /tmp se saare temporary browser/playwright/cache folders saaf karein (/tmp/chromium binary ko chhodkar)
+function purgeTempCaches() {
   try {
     const tmpDir = os.tmpdir();
     for (const entry of fs.readdirSync(tmpDir)) {
-      if (entry.startsWith("aura_pw_") || entry.startsWith("core-dumps")) {
+      if (
+        entry.startsWith("aura_pw_") ||
+        entry.startsWith("playwright") ||
+        entry.startsWith("chromium-") ||
+        entry.startsWith(".org.chromium.") ||
+        entry === "Crashpad" ||
+        entry === "core-dumps"
+      ) {
         fs.rmSync(path.join(tmpDir, entry), { recursive: true, force: true });
       }
     }
   } catch {}
 }
-cleanStaleTempDirs();
+
+// Startup par purana kachra saaf karein
+purgeTempCaches();
 
 async function browsePageClean(targetUrl) {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "aura_pw_"));
+  let browser = null;
   let context = null;
 
   try {
     const execPath = await chromium.executablePath();
-    // Safe headless flags (bina --user-data-dir ke)
     const safeArgs = [
       ...chromium.args.filter(arg => !arg.startsWith("--user-data-dir")),
       "--no-sandbox",
       "--disable-setuid-sandbox",
       "--disable-dev-shm-usage",
       "--disable-gpu",
-      "--disk-cache-size=1"
+      "--disable-crash-reporter",
+      "--disable-breakpad",
+      "--no-first-run",
+      "--disk-cache-size=1",
+      "--media-cache-size=1",
+      "--aggressive-cache-discard"
     ];
 
-    context = await playwrightChromium.launchPersistentContext(userDataDir, {
+    // Ephemeral incognito browser launch (disk par persistent profile folder nahi banega)
+    browser = await playwrightChromium.launch({
       executablePath: execPath,
       headless: true,
       args: safeArgs
     });
 
-    const page = context.pages()[0] || (await context.newPage());
+    context = await browser.newContext({
+      viewport: { width: 1280, height: 720 },
+      userAgent:
+        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
+    });
+
+    const page = await context.newPage();
+
+    // Heavy images/fonts/media block karein taaki RAM aur disk cache bilkul na bhare
+    await page.route("**/*", route => {
+      const type = route.request().resourceType();
+      if (type === "image" || type === "media" || type === "font") {
+        return route.abort();
+      }
+      return route.continue();
+    });
+
     await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
+    await page.waitForTimeout(800); // JS-rendered sites ke liye chhota wait
+
     const title = await page.title();
     const bodyText = await page.evaluate(() => document.body?.innerText || "");
 
     const cleanText = `Title: ${title}\n\n${bodyText.replace(/\n{3,}/g, "\n\n").trim()}`;
     return cleanText.slice(0, 15000);
   } finally {
-    if (context) {
-      await context.close().catch(() => {});
-    }
-    // Har task ke baad browser cache aur temp folder turant saaf karein (ENOSPC fix)
-    fs.rmSync(userDataDir, { recursive: true, force: true });
+    if (context) await context.close().catch(() => {});
+    if (browser) await browser.close().catch(() => {});
+    // Har call ke baad bache hue /tmp/playwright* aur /tmp/chromium-* turant wipe karein
+    purgeTempCaches();
   }
 }
 
@@ -155,3 +185,4 @@ app.get("/", (req, res) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`AURA Browser MCP Server listening on port ${PORT}`);
 });
+    
